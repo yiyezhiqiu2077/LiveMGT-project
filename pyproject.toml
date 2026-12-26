@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "livemgt"
+version = "0.1.0"
+description = "Interactive image editing with sparse masked generative transformers"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch==2.11.0",
+    "torchvision==0.26.0",
+    "diffusers==0.32.1",
+    "transformers==4.47.1",
+    "accelerate==1.0.1",
+    "peft==0.14.0",
+    "numpy==1.26.4",
+    "Pillow",
+    "PyYAML",
+    "huggingface_hub",
+    "safetensors",
+    "sentencepiece",
+    "termcolor",
+    "tqdm",
+    "einops",
+    "opencv-python",
+    "scipy",
+]
+
+[project.optional-dependencies]
+training = ["bitsandbytes==0.48.2", "datasets==2.21.0", "pyarrow==20.0.0"]
+tracking = ["wandb"]
+benchmark = ["pyarrow==20.0.0", "lpips==0.1.4", "torchmetrics>=1.0,<2", "matplotlib", "open_clip_torch", "loralib"]
+test = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["livemgt*", "evaluation*"]

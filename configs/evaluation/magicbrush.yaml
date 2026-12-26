@@ -1,0 +1,28 @@
+benchmark: magicbrush
+required_prefix_threshold: 1.0
+defaults:
+  resolution: 1024
+  bf16: true
+  seed: 42
+  warmup: 1
+  limit: null
+  preserve_unmasked_pixels: false
+  split: test
+  mode: single
+  metrics: l1,l2,clip-i,dino
+backends:
+  vanilla:
+    num_inference_steps: 36
+    guidance_scale: 6.0
+    mask_mode: none
+  livemgt:
+    num_inference_steps: 18
+    guidance_scale: 6.0
+    mask_mode: provided
+    sparse_target_halo: 0
+    reference_kv_cache_threshold: 1.0
+  livemgt_distilled:
+    num_inference_steps: 1
+    guidance_scale: 1.0
+    mask_mode: provided
+    sparse_target_halo: null

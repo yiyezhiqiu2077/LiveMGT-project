@@ -1,0 +1,28 @@
+benchmark: pie_bench
+required_prefix_threshold: 1.0
+defaults:
+  resolution: 1024
+  bf16: true
+  seed: 42
+  warmup: 1
+  limit: null
+  preserve_unmasked_pixels: false
+  metric_resolution: 512
+  prompt_field: editing_instruction
+  metrics: structure_distance,psnr_unedit_part,lpips_unedit_part,mse_unedit_part,ssim_unedit_part,clip_similarity_source_image,clip_similarity_target_image,clip_similarity_target_image_edit_part
+backends:
+  vanilla:
+    num_inference_steps: 36
+    guidance_scale: 6.0
+    mask_mode: none
+  livemgt:
+    num_inference_steps: 18
+    guidance_scale: 6.0
+    mask_mode: provided
+    sparse_target_halo: 0
+    reference_kv_cache_threshold: 1.0
+  livemgt_distilled:
+    num_inference_steps: 1
+    guidance_scale: 1.0
+    mask_mode: provided
+    sparse_target_halo: null

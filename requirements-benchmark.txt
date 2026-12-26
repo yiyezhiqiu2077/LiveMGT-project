@@ -1,0 +1,4 @@
+# Use scripts/setup_benchmark_env.sh to prepare the build tools first.
+-e .[benchmark]
+git+https://github.com/openai/CLIP.git
+git+https://github.com/SunzeY/AlphaCLIP.git

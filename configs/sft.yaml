@@ -1,0 +1,55 @@
+base_model: EditMGT
+pretrained_model_name_or_path: checkpoint/EditMGT
+transformer_subfolder: editmgt
+output_dir: runs/livemgt_sft
+max_train_steps: 8000
+resolution: 1024
+instance_dataset: InterEditDataset
+dataset_split: train
+dataset_language: en
+instance_data_dir: null
+dataset_cache_dir: data/inter_edit_tar_index
+inter_edit_translations_dir: null
+magicbrush_data_dir: null
+maskedit_data_dir: null
+datasets:
+  inter_edit_probability: 0.90
+  magicbrush_probability: 0.05
+  maskedit_probability: 0.05
+exclude_inter_edit_text_editing: true
+text_encoder_architecture: CLIP_Gemma2
+train_edit_model: true
+edit_only_diffusion: true
+sparse_target: true
+token_type_rope: true
+region_size_conditioning: true
+cache_conditioning: true
+condition_cache_threshold: 1.0
+time_conditioning: mask_ratio
+timestep_sampling: cosine
+mask_loss_reduction: sample
+inference_steps: 18
+guidance_scale: 6
+reference_kv_cache_threshold: 1.0
+preserve_unmasked_pixels: false
+learning_rate: 0.0001
+train_batch_size: 4
+gradient_accumulation_steps: 8
+max_grad_norm: 10
+cond_dropout_prob: 0.1
+mask_bbox_prob: 0.1
+sparse_target_halo: 0
+supervise_target_halo: false
+mixed_precision: "no"
+use_8bit_adam: true
+lr_scheduler: constant
+dataloader_num_workers: 2
+checkpointing_steps: 200
+validation_steps: 200
+validation_at_start: true
+validation_num_images: 5
+validation_seed: 42
+validation_negative_prompt: ""
+logging_steps: 10
+report_to: none
+allow_condition_cache_threshold_change_on_resume: false

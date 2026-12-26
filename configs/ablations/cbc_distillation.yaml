@@ -1,0 +1,10 @@
+extends: ../cbc_distillation.yaml
+max_steps: 500
+variants:
+  dimo: {enabled: false}
+  g_only: {geometry_loss: false, evidence_weight: 0.0}
+  w_only: {weighted_pseudo_mask: false, evidence_weight: 0.0}
+  g_w: {evidence_weight: 0.0}
+  without_g: {weighted_pseudo_mask: false}
+  without_w: {geometry_loss: false}
+  full_cbc: {}

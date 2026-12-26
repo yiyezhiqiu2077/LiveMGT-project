@@ -1,0 +1,460 @@
+# Copyright 2025 EditMGT Team. All rights reserved.
+import os
+from termcolor import cprint
+import torch
+import random
+from PIL import Image
+from torch.utils.data import Dataset
+from torchvision import transforms
+from PIL.ImageOps import exif_transpose
+from torch.utils.data import IterableDataset
+import io
+import json
+import logging
+from livemgt.data.masks import normalize_edit_mask_image, resize_binary_edit_mask
+from livemgt.data.text import tokenize_prompt
+
+EDIT_MASK_KEYS = ("edit_mask", "mask", "mask_image", "editing_mask", "mask_png")
+logger = logging.getLogger(__name__)
+
+
+def safe_exif_transpose(image):
+    """Apply valid EXIF orientation and keep decoded pixels if EXIF is malformed."""
+    try:
+        return exif_transpose(image)
+    except (SyntaxError, ValueError) as error:
+        if "exif" not in image.info:
+            raise
+        clean = image.copy()
+        clean.info.pop("exif", None)
+        clean._exif = None
+        logger.warning("Ignoring malformed image EXIF metadata: %s", error)
+        return exif_transpose(clean)
+
+
+def _decode_image_value(value):
+    """Decode common parquet/HuggingFace image representations into PIL."""
+    if isinstance(value, Image.Image):
+        return value
+    if isinstance(value, dict):
+        if value.get("bytes") is not None:
+            return Image.open(io.BytesIO(value["bytes"]))
+        if value.get("path") is not None:
+            return Image.open(value["path"])
+    if isinstance(value, (bytes, bytearray)):
+        return Image.open(io.BytesIO(value))
+    if isinstance(value, str):
+        return Image.open(value)
+    raise TypeError(f"Unsupported image value type: {type(value)!r}")
+
+
+def _get_edit_mask(sample):
+    for key in EDIT_MASK_KEYS:
+        if key in sample and sample[key] is not None:
+            return _decode_image_value(sample[key])
+    raise KeyError(f"Edit-only training requires one of mask fields: {EDIT_MASK_KEYS}")
+
+
+def process_edit_sample(target_image, source_image, edit_mask, size, norm=False, ensure_edit_in_crop=False):
+    """Apply one shared resize/crop to target, source, and edit mask.
+
+    Returned ``edit_mask`` is float [1,H,W], with 1 denoting the region to edit.
+    """
+    target_image = safe_exif_transpose(target_image).convert("RGB")
+    source_image = safe_exif_transpose(source_image).convert("RGB")
+    edit_mask = normalize_edit_mask_image(edit_mask)
+    orig_height, orig_width = target_image.height, target_image.width
+
+    target_image = transforms.Resize(size, interpolation=transforms.InterpolationMode.BILINEAR)(target_image)
+    resized_size = (target_image.height, target_image.width)
+    source_image = transforms.functional.resize(
+        source_image, resized_size, interpolation=transforms.InterpolationMode.BILINEAR
+    )
+    edit_mask = resize_binary_edit_mask(edit_mask, resized_size)
+    c_top, c_left, _, _ = transforms.RandomCrop.get_params(target_image, output_size=(size, size))
+    if ensure_edit_in_crop:
+        positive_mask = transforms.ToTensor()(edit_mask)[0].ge(0.5)
+        if not positive_mask[c_top:c_top + size, c_left:c_left + size].any() and positive_mask.any():
+            # Inter-Edit contains portrait/landscape images with localized masks.
+            # If a random square crop misses the edit, anchor it on a positive pixel.
+            positive_positions = positive_mask.nonzero(as_tuple=False)
+            anchor = positive_positions[torch.randint(len(positive_positions), (1,)).item()]
+            row, col = anchor.tolist()
+            c_top = torch.randint(max(0, row - size + 1), min(row, target_image.height - size) + 1, (1,)).item()
+            c_left = torch.randint(max(0, col - size + 1), min(col, target_image.width - size) + 1, (1,)).item()
+
+    def crop(image):
+        return transforms.functional.crop(image, c_top, c_left, size, size)
+
+    target_tensor = transforms.ToTensor()(crop(target_image))
+    source_tensor = transforms.ToTensor()(crop(source_image))
+    mask_tensor = transforms.ToTensor()(crop(edit_mask)).ge(0.5).float()
+    if norm:
+        normalize = transforms.Normalize([0.5] * 3, [0.5] * 3)
+        target_tensor = normalize(target_tensor)
+        source_tensor = normalize(source_tensor)
+
+    return {
+        "image": target_tensor,
+        "reference_image": source_tensor,
+        "edit_mask": mask_tensor,
+        "micro_conds": torch.tensor([orig_width, orig_height, c_top, c_left, 6.0]),
+    }
+
+
+
+
+
+
+def process_image(image, size, norm=False):
+    image = safe_exif_transpose(image)
+
+    if not image.mode == "RGB":
+        image = image.convert("RGB")
+
+    orig_height = image.height
+    orig_width = image.width
+
+    image = transforms.Resize(size, interpolation=transforms.InterpolationMode.BILINEAR)(image)
+
+    c_top, c_left, _, _ = transforms.RandomCrop.get_params(image, output_size=(size, size))
+    image = transforms.functional.crop(image, c_top, c_left, size, size)
+    image = transforms.ToTensor()(image)
+
+    if norm:
+        image = transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True)(image)
+
+    micro_conds = torch.tensor(
+        [orig_width, orig_height, c_top, c_left, 6.0], # [size[0], size[1], 0, 0, 6.0],
+    )
+
+    return {"image": image, "micro_conds": micro_conds}
+
+
+class _ParquetStream(IterableDataset):
+    def __len__(self):
+        return 10000000
+
+    def _distribute_files_across_ranks(self):
+        """Ensure that different ranks obtain different subsets of files"""
+        sorted_files = sorted(self.parquet_files)
+
+        # Use a fixed seed to scramble the file to ensure that the scrambling results of all ranks are consistent
+        global_random = random.Random(42)
+        global_random.shuffle(sorted_files)
+
+        # Distribute files evenly to each rank
+        rank_files = []
+        for i, file_path in enumerate(sorted_files):
+            if i % self.world_size == self.rank:
+                rank_files.append(file_path)
+
+        # Use the rank-specific random seed to shuffle the files of that rank again
+        if self.shuffle:
+            random.shuffle(rank_files)
+
+        self.parquet_files = rank_files
+
+    def _sort_and_shuffle(self, data, seed=42):
+        """Sort and shuffle the file list"""
+        data.sort()
+        # Use rank-specific seeds to ensure different ranks have different orders
+        random.Random(seed + self.rank).shuffle(data)
+        return data
+
+    def _split_shard(self, data, shard_idx, shard_size):
+        """Shard the data"""
+        num = len(data)
+        if num < shard_size:
+            print(f"Data size ({num}) < shard size ({shard_size}), may cause uneven distribution")
+            return data if shard_idx == 0 else []
+
+        start_idx = (num * shard_idx) // shard_size
+        end_idx = (num * (shard_idx + 1)) // shard_size
+        return data[start_idx:end_idx]
+
+    def _process_sample(self, sample):
+        if not sample:
+            print("Sample missing")
+            return None
+
+        if 'task2' in sample.keys():
+            task2_data = sample.get('task2', '{"Caption": "This is a test image"}')
+            if isinstance(task2_data, str):
+                caption_data = json.loads(task2_data)
+            else:
+                # Sometimes task2 may already be a dictionary
+                caption_data = task2_data
+
+            generated_caption = caption_data.get("Caption", None) or caption_data.get("caption", None)
+        else:
+            generated_caption = sample.get('caption', "This is a test image")
+
+        if not generated_caption:
+            generated_caption = 'This is a test image'
+
+        if 'image' in sample.keys():
+            image_path = sample['image']
+        else:
+            image_path = sample['img']
+
+        # Check image data
+        if 'bytes' not in image_path:
+            print(f"Image data missing 'bytes' field: {image_path.keys() if isinstance(image_path, dict) else 'not a dict'}")
+            return None
+
+        instance_image = Image.open(io.BytesIO(image_path['bytes']))
+        rv = process_image(instance_image, self.size, self.norm)
+
+        if isinstance(self.tokenizer, list):
+            _tmp_ = tokenize_prompt(self.tokenizer, generated_caption, self.text_encoder_architecture)
+            rv["prompt_input_ids"] = [_tmp_[0][0], _tmp_[1][0]]
+        else:
+            rv["prompt_input_ids"] = tokenize_prompt(self.tokenizer, generated_caption, self.text_encoder_architecture)[0]
+
+        return rv
+
+    def _generate_samples(self, seed=42):
+        """The main logic of generating samples"""
+        # Note: Files are already assigned to each rank during initialization; no further assignment is required.
+        # Operate only on files in the current rank.
+        worker_files = self.parquet_files.copy()
+
+        # Shard by worker
+        worker_info = torch.utils.data.get_worker_info()
+        if worker_info is not None:
+            if len(worker_files) % worker_info.num_workers != 0:
+                print(
+                    f"[DATA]--current rank [{self.rank}] file num {len(worker_files)} "
+                    f"cannot evenly split to worker_num {worker_info.num_workers}"
+                )
+            worker_files = self._split_shard(
+                worker_files,
+                worker_info.id,
+                worker_info.num_workers,
+            )
+
+        if self.shuffle:
+            current_seed = seed + self.rank
+            if worker_info is not None:
+                current_seed += worker_info.id
+            random.seed(current_seed)
+            random.shuffle(worker_files)
+
+        print(f"Rank {self.rank} {'Worker ' + str(worker_info.id) if worker_info else ''} processing {len(worker_files)} files")
+
+        # Traverse each file and generate samples
+        while True:
+            for file_path in worker_files:
+                try:
+                    table = self._read_parquet(file_path)
+                    batch_dict = table.to_pydict()
+
+                   # Check if there is data
+                    if not batch_dict or all(len(v) == 0 for v in batch_dict.values()):
+                        print(f"Empty data in file: {file_path}")
+                        continue
+
+                    # Process each line
+                    num_rows = len(next(iter(batch_dict.values())))
+                    processed_count = 0
+
+                    # Randomly shuffle the order of rows to ensure that different ranks do not read data in the same order
+                    row_indices = list(range(num_rows))
+                    if self.shuffle:
+                        random.shuffle(row_indices)
+
+                    for i in row_indices:
+                        sample = {k: v[i] for k, v in batch_dict.items()}
+                        processed_sample = self._process_sample(sample)
+                        if processed_sample is not None:
+                            processed_count += 1
+                            yield processed_sample
+
+                except Exception as e:
+                    print(f"Error processing file {file_path}: {str(e)}")
+                    continue
+
+            if not self.repeat:
+                break
+            # Reshuffle the file order at the end of each epoch
+            if self.shuffle:
+                random.shuffle(worker_files)
+
+    def __iter__(self):
+        """Returns an iterator"""
+        # Use rank-specific seeds to ensure different ranks have different random sequences
+        return self._generate_samples(seed=42 + self.rank)
+
+    def _read_parquet(self, file_path):
+        import pyarrow.parquet as pq
+
+        return pq.read_table(file_path)
+
+class HuggingFaceDataset(Dataset):
+    def __init__(
+        self,
+        hf_dataset,
+        tokenizer,
+        image_key,
+        prompt_key,
+        prompt_prefix=None,
+        size=512,
+        text_encoder_architecture='CLIP',
+        require_edit_mask=False,
+    ):
+        self.size = size
+        self.image_key = image_key
+        self.prompt_key = prompt_key
+        self.tokenizer = tokenizer
+        self.hf_dataset = hf_dataset
+        self.prompt_prefix = prompt_prefix
+        self.text_encoder_architecture = text_encoder_architecture
+        self.require_edit_mask = require_edit_mask
+
+    def __len__(self):
+        return len(self.hf_dataset)
+
+    def __getitem__(self, index):
+        item = self.hf_dataset[index]
+
+        rv = process_image(item[self.image_key], self.size)
+
+        prompt = item[self.prompt_key]
+
+        if self.prompt_prefix is not None:
+            prompt = self.prompt_prefix + prompt
+
+        if isinstance(self.tokenizer, list):
+            _tmp_ = tokenize_prompt(self.tokenizer, prompt, self.text_encoder_architecture)
+            rv["prompt_input_ids"] = [_tmp_[0][0],_tmp_[1][0]]
+        else:
+            rv["prompt_input_ids"] = tokenize_prompt(self.tokenizer, prompt, self.text_encoder_architecture)[0]
+
+        return rv
+
+class HuggingFaceEditDataset(HuggingFaceDataset):
+    def __getitem__(self, index):
+        item = self.hf_dataset[index]
+
+        if self.require_edit_mask:
+            rv = process_edit_sample(
+                _decode_image_value(item['edited_file']),
+                _decode_image_value(item['image_file']),
+                _get_edit_mask(item),
+                self.size,
+            )
+        else:
+            rv = process_image(item['edited_file'], self.size)  # edit results
+
+        prompt = item[self.prompt_key]
+
+        if self.prompt_prefix is not None:
+            prompt = self.prompt_prefix + prompt
+
+        if isinstance(self.tokenizer, list):
+            _tmp_ = tokenize_prompt(self.tokenizer, prompt, self.text_encoder_architecture)
+            rv["prompt_input_ids"] = [_tmp_[0][0],_tmp_[1][0]]
+        else:
+            rv["prompt_input_ids"] = tokenize_prompt(self.tokenizer, prompt, self.text_encoder_architecture)[0]
+
+        if not self.require_edit_mask:
+            rv['reference_image'] = process_image(item["image_file"], size=self.size)['image'] # raw image
+
+        return rv
+
+class _EditParquetStream(_ParquetStream):
+    def _process_sample(self, sample):
+        if not sample:
+            print("Sample missing")
+            return None
+
+        if 'edit_instruction' in sample.keys():
+            instruction = sample['edit_instruction']
+        else:
+            instruction = sample['instruction']
+
+        if 'output' in sample.keys():
+            edited_file = _decode_image_value(sample['output'])
+        elif 'output_img' in sample.keys():
+            edited_file = _decode_image_value(sample['output_img'])
+        elif 'generated_image' in sample.keys():
+            edited_file = _decode_image_value(sample['generated_image'])
+        else:
+            edited_file = _decode_image_value(sample['edited_file'])
+
+        if 'input' in sample.keys():
+            image_file = _decode_image_value(sample['input'])
+        elif 'input_img' in sample.keys():
+            image_file = _decode_image_value(sample['input_img'])
+        else:
+            image_file = _decode_image_value(sample['image_file'])
+
+        if self.require_edit_mask:
+            rv = process_edit_sample(
+                edited_file, image_file, _get_edit_mask(sample), self.size, self.norm
+            )
+        else:
+            rv = process_image(edited_file, self.size, self.norm) # edit results
+            rv['reference_image'] = process_image(image_file, size=self.size, norm=self.norm)['image'] # raw image
+
+        if isinstance(self.tokenizer, list):
+            _tmp_ = tokenize_prompt(self.tokenizer, instruction, self.text_encoder_architecture)
+            rv["prompt_input_ids"] = [_tmp_[0][0], _tmp_[1][0]]
+        else:
+            rv["prompt_input_ids"] = tokenize_prompt(self.tokenizer, instruction, self.text_encoder_architecture)[0]
+        return rv
+
+
+class LocalEditParquetDataset(_EditParquetStream):
+    """Stream a deterministic train/test file split from local parquet files."""
+
+    def __init__(
+        self,
+        root_dir,
+        split_manifest,
+        split="train",
+        tokenizer=None,
+        size=512,
+        text_encoder_architecture="CLIP",
+        norm=False,
+        rank=0,
+        world_size=1,
+        shuffle=True,
+        repeat=True,
+        require_edit_mask=True,
+    ):
+        if split not in ("train", "test"):
+            raise ValueError(f"split must be 'train' or 'test', got {split!r}")
+        random.seed(23 + rank)
+        self.root_dir = root_dir
+        self.tokenizer = tokenizer
+        self.size = size
+        self.text_encoder_architecture = text_encoder_architecture
+        self.norm = norm
+        self.rank = rank
+        self.world_size = world_size
+        self.shuffle = shuffle
+        self.repeat = repeat
+        self.require_edit_mask = require_edit_mask
+
+        with open(split_manifest, "r") as handle:
+            manifest = json.load(handle)
+        if split not in manifest:
+            raise KeyError(f"Split manifest has no {split!r} entry: {split_manifest}")
+        self.parquet_files = [
+            path if os.path.isabs(path) else os.path.join(root_dir, path)
+            for path in manifest[split]
+        ]
+        if not self.parquet_files:
+            raise ValueError(f"No parquet files in {split!r} split")
+        missing = [path for path in self.parquet_files if not os.path.isfile(path)]
+        if missing:
+            raise FileNotFoundError(f"Missing parquet file from manifest: {missing[0]}")
+        if world_size > 1:
+            self._distribute_files_across_ranks()
+
+    def _read_parquet(self, file_path):
+        import pyarrow.parquet as pq
+
+        return pq.read_table(file_path)

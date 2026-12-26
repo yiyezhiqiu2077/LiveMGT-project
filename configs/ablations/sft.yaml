@@ -1,0 +1,9 @@
+extends: ../sft.yaml
+max_train_steps: 2000
+variants:
+  mask_control: {}
+  no_micro_conditions: {disable_micro_conditions: true}
+  bbox_only: {mask_bbox_prob: 1.0}
+  no_token_type_rope: {token_type_rope: false}
+  no_condition_isolation: {cache_conditioning: false}
+  no_region_size: {region_size_conditioning: false}
